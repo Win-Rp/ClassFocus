@@ -17,10 +17,20 @@ DB_PATH = DATA_DIR / "classfocus.db"
 for folder in (DATA_DIR, STORAGE_DIR, AVATAR_DIR, SCREENSHOT_DIR):
     folder.mkdir(parents=True, exist_ok=True)
 
+from sqlalchemy import event as _sa_event
+
 engine = create_engine(
     f"sqlite:///{DB_PATH.as_posix()}",
-    connect_args={"check_same_thread": False},
+    connect_args={"check_same_thread": False, "timeout": 30},
 )
+
+
+@_sa_event.listens_for(engine, "connect")
+def _set_sqlite_pragma(dbapi_connection, _connection_record):
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA busy_timeout=30000")
+    cursor.close()
 
 
 def get_session():

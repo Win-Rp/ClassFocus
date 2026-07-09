@@ -16,7 +16,7 @@ from sqlmodel import Session, select
 from .analysis_engine import AnalysisEngine, test_camera_connection
 from .database import AVATAR_DIR, STORAGE_DIR, get_session, get_settings, init_db
 from .models import AlertRecord, CameraTestRequest, Person, PersonUpdate, SystemSetting
-from .vision import capture_snapshot, list_local_cameras
+from .vision import capture_snapshot
 
 
 analysis_engine = AnalysisEngine()
@@ -49,6 +49,7 @@ def person_to_dict(person: Person) -> dict:
         "role": person.role,
         "enabled": person.enabled,
         "avatarPath": person.avatar_path,
+        "seatZone": person.seat_zone,
         "createdAt": person.created_at,
         "updatedAt": person.updated_at,
     }
@@ -144,6 +145,25 @@ def delete_person(person_id: int, session: Session = Depends(get_session)):
     return {"ok": True}
 
 
+@app.put("/api/people/{person_id}/seat-zone")
+def update_seat_zone(person_id: int, payload: dict, session: Session = Depends(get_session)):
+    """更新人员的座位区域多边形（JSON 数组 [[x1,y1],[x2,y2],...]）"""
+    person = session.get(Person, person_id)
+    if person is None:
+        raise HTTPException(status_code=404, detail="人员不存在")
+    import json
+    zone = payload.get("seatZone")
+    if zone is not None:
+        person.seat_zone = json.dumps(zone) if isinstance(zone, list) else str(zone)
+    else:
+        person.seat_zone = None
+    person.updated_at = datetime.now(timezone.utc)
+    session.add(person)
+    session.commit()
+    session.refresh(person)
+    return person_to_dict(person)
+
+
 @app.get("/api/settings")
 def read_settings(session: Session = Depends(get_session)):
     setting = get_settings(session)
@@ -155,6 +175,7 @@ def update_settings(payload: dict, session: Session = Depends(get_session)):
     setting = get_settings(session)
     for key in (
         "camera_source",
+        "camera_type",
         "focus_threshold",
         "leave_duration_seconds",
         "absence_duration_seconds",
@@ -174,10 +195,6 @@ def camera_test(payload: CameraTestRequest):
     ok = test_camera_connection(payload.source)
     return {"ok": ok}
 
-
-@app.get("/api/cameras")
-def cameras_list():
-    return {"items": list_local_cameras()}
 
 
 @app.post("/api/camera/snapshot")
@@ -235,7 +252,7 @@ def stream_mjpeg():
                 b"--frame\r\n"
                 b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
             )
-            time.sleep(0.2)
+            time.sleep(0.033)  # ~30 FPS 轮询
 
     return StreamingResponse(
         frame_generator(),

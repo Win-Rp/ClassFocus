@@ -61,6 +61,7 @@ export type DashboardState = {
 export type Settings = {
   id: number;
   camera_source: string;
+  camera_type: string;
   focus_threshold: number;
   leave_duration_seconds: number;
   absence_duration_seconds: number;
@@ -74,11 +75,5 @@ export type ToastAlert = {
   detail: string;
   level: string;
   happenedAt: string;
-};
-
-export type CameraDevice = {
-  label: string;
-  source: string;
-  device_index?: string;
 };
 

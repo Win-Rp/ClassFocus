@@ -16,6 +16,7 @@ class PersonBase(SQLModel):
     role: str
     enabled: bool = True
     avatar_path: Optional[str] = None
+    seat_zone: Optional[str] = None  # JSON polygon array, e.g. "[[200,300],[400,300],[400,600],[200,600]]"
 
 
 class Person(PersonBase, table=True):
@@ -30,11 +31,13 @@ class PersonUpdate(SQLModel):
     role: Optional[str] = None
     enabled: Optional[bool] = None
     avatar_path: Optional[str] = None
+    seat_zone: Optional[str] = None
 
 
 class SystemSetting(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     camera_source: str = ""
+    camera_type: str = "stream"
     focus_threshold: float = 60
     leave_duration_seconds: int = 10
     absence_duration_seconds: int = 15
@@ -44,6 +47,7 @@ class SystemSetting(SQLModel, table=True):
 
 class SystemSettingUpdate(SQLModel):
     camera_source: Optional[str] = None
+    camera_type: Optional[str] = None
     focus_threshold: Optional[float] = None
     leave_duration_seconds: Optional[int] = None
     absence_duration_seconds: Optional[int] = None

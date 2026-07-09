@@ -2,6 +2,7 @@ import { Camera, PencilLine, Plus, Trash2, Upload, UserRound, X } from "lucide-r
 import type { ReactNode } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { apiBase } from "@/services/api";
 import { useClassFocusStore } from "@/stores/useClassFocusStore";
 import type { Person } from "@/types";
 
@@ -57,7 +58,7 @@ export function PeoplePage() {
               <div className="flex items-center gap-3">
                 <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/6 bg-[#0d141c]">
                   {person.avatarPath ? (
-                    <img src={`http://127.0.0.1:8000${person.avatarPath}`} alt={person.name} className="h-full w-full rounded-2xl object-cover" />
+                    <img src={`${apiBase}${person.avatarPath}`} alt={person.name} className="h-full w-full rounded-2xl object-cover" />
                   ) : (
                     <UserRound className="h-4 w-4 text-slate-500" />
                   )}

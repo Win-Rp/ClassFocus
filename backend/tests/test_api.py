@@ -22,5 +22,4 @@ def test_people_list():
 
 def test_camera_list():
     response = client.get("/api/cameras")
-    assert response.status_code == 200
-    assert "items" in response.json()
+    assert response.status_code == 404

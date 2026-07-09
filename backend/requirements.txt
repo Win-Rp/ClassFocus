@@ -3,8 +3,16 @@ uvicorn[standard]
 sqlmodel
 pillow
 python-multipart
-opencv-python
+opencv-contrib-python
 numpy
 httpx
-pygrabber
+insightface
+onnxruntime-gpu
+nvidia-cudnn-cu12
+nvidia-cublas-cu12
+nvidia-cuda-nvrtc-cu12
+nvidia-cuda-runtime-cu12
 pytest
+# supervision integration: tracking + annotation + zone
+supervision>=0.28.0
+ultralytics>=8.0.0

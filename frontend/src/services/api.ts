@@ -1,6 +1,6 @@
-import type { AlertRecord, CameraDevice, DashboardState, Person, Settings } from "@/types";
+import type { AlertRecord, DashboardState, Person, Settings } from "@/types";
 
-const DEFAULT_API_BASE = "http://127.0.0.1:8000";
+const DEFAULT_API_BASE = "http://127.0.0.1:8585";
 
 export const apiBase =
   import.meta.env.VITE_API_BASE?.replace(/\/$/, "") ||
@@ -65,7 +65,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ source }),
     }),
-  getCameras: () => request<{ items: CameraDevice[] }>("/api/cameras"),
   snapshot: (source: string) => {
     const url = `${apiBase}/api/camera/snapshot`;
     return fetch(url, {

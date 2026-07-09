@@ -1,10 +1,54 @@
 from __future__ import annotations
 
+import ctypes
+import logging
+import os
+import sys
+
+
+def _preload_cuda_libs():
+    """在 Linux 上预加载 pip 安装的 NVIDIA CUDA 库，确保 onnxruntime 能找到它们。"""
+    if not sys.platform.startswith("linux"):
+        return
+
+    lib_dirs = []
+    for pkg in ("cudnn", "cublas", "cuda_nvrtc", "cuda_runtime"):
+        try:
+            mod = __import__(f"nvidia.{pkg}", fromlist=["__path__"])
+            if hasattr(mod, "__path__") and mod.__path__:
+                lib_dir = os.path.join(mod.__path__[0], "lib")
+            elif hasattr(mod, "__file__") and mod.__file__:
+                lib_dir = os.path.join(os.path.dirname(mod.__file__), "lib")
+            else:
+                continue
+            if os.path.isdir(lib_dir):
+                lib_dirs.append(lib_dir)
+        except (ImportError, AttributeError):
+            pass
+
+    # 更新 LD_LIBRARY_PATH 供后续子进程使用
+    if lib_dirs:
+        current = os.environ.get("LD_LIBRARY_PATH", "")
+        os.environ["LD_LIBRARY_PATH"] = ":".join(lib_dirs) + (":" + current if current else "")
+
+    # 预加载关键库（解决 onnxruntime 启动时找不到 libcudnn.so.9 的问题）
+    for lib_name in ("libcudnn.so.9", "libcublas.so.12", "libcublasLt.so.12"):
+        for lib_dir in lib_dirs:
+            lib_path = os.path.join(lib_dir, lib_name)
+            if os.path.exists(lib_path):
+                try:
+                    ctypes.CDLL(lib_path, mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    pass
+                break
+
+
+_preload_cuda_libs()
+
 from dataclasses import dataclass
 from pathlib import Path
-import subprocess
 from threading import Lock
-from typing import Iterable
+from typing import Any, Iterable
 
 import cv2
 import numpy as np
@@ -16,138 +60,61 @@ from .models import Person
 
 _INSIGHTFACE_LOCK = Lock()
 _ANALYZER: FaceAnalysis | None = None
-_CACHED_CAMERA_MAP: list[dict[str, str]] = []
-_CAMERA_MAP_TIMESTAMP = 0.0
+_PROVIDER_INFO_PRINTED = False  # 避免重复打印
 
 
-def _names_match(a: str, b: str) -> bool:
-    """Check if two camera names refer to the same device (case-insensitive substring)."""
-    a_l = a.lower().strip()
-    b_l = b.lower().strip()
-    if a_l == b_l:
-        return True
-    return a_l in b_l or b_l in a_l
+def _log_provider_info(analyzer: FaceAnalysis, logger: logging.Logger) -> None:
+    """输出每个模型 session 实际使用的执行提供者信息。"""
+    global _PROVIDER_INFO_PRINTED
+    if _PROVIDER_INFO_PRINTED:
+        return
+    _PROVIDER_INFO_PRINTED = True
 
+    using_cuda = False
+    print("\n" + "=" * 60)
+    print("[ClassFocus] 人脸分析引擎初始化完成")
+    print("=" * 60)
 
-def _read_directshow_cameras() -> list[str]:
-    """Enumerate DirectShow video devices via pygrabber.
-
-    This returns camera names in the SAME order as OpenCV's CAP_DSHOW backend,
-    avoiding the mismatch between WMI enumeration order and DirectShow order.
-    """
-    try:
-        from pygrabber.dshow_graph import FilterGraph
-        graph = FilterGraph()
-        return list(graph.get_input_devices())
-    except Exception:
-        return []
-
-
-def _read_windows_cameras() -> list[dict[str, str]]:
-    """Get camera friendly names and USB device paths from WMI."""
-    try:
-        cmd = [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            (
-                "Get-CimInstance Win32_PnPEntity | "
-                "Where-Object { $_.PNPClass -eq 'Camera' -or $_.Service -eq 'usbvideo' } | "
-                "Select-Object Name, DeviceID | ConvertTo-Csv -NoTypeInformation"
-            ),
-        ]
-        completed = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
-        lines = completed.stdout.strip().splitlines()
-        result: list[dict[str, str]] = []
-        for line in lines[1:]:  # skip header
-            parts = line.split('","')
-            if len(parts) >= 2:
-                name = parts[0].strip().strip('"')
-                device_id = parts[1].strip().strip('"')
-                result.append({"name": name, "device_path": device_id})
-        return result
-    except Exception:
-        return []
-
-
-def _read_windows_camera_labels() -> list[str]:
-    """Legacy: return just camera names from WMI (kept for backward compat)."""
-    return [cam["name"] for cam in _read_windows_cameras()]
-
-
-def _get_camera_map() -> list[dict[str, str]]:
-    global _CACHED_CAMERA_MAP, _CAMERA_MAP_TIMESTAMP
-    import time as _time
-    now = _time.time()
-    if _CACHED_CAMERA_MAP and now - _CAMERA_MAP_TIMESTAMP < 30:
-        return _CACHED_CAMERA_MAP
-
-    # 1) Get DirectShow camera names (same order as OpenCV CAP_DSHOW)
-    dshow_names = _read_directshow_cameras()
-
-    # 2) Get WMI camera info (name + device_path) for stable identifiers
-    wmi_cameras = _read_windows_cameras()
-
-    result: list[dict[str, str]] = []
-
-    if dshow_names:
-        # Use DirectShow order - this matches OpenCV's CAP_DSHOW index order
-        for idx, dshow_name in enumerate(dshow_names):
-            # Verify this index actually works with OpenCV
-            cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
-            if not cap.isOpened():
-                cap.release()
-                continue
-            ok, frame = cap.read()
-            cap.release()
-            if not ok or frame is None:
-                continue
-
-            # Find matching WMI device path for stable identification
-            device_path = ""
-            for wmi_cam in wmi_cameras:
-                if _names_match(dshow_name, wmi_cam["name"]):
-                    device_path = wmi_cam["device_path"]
-                    break
-
-            # Use device_path as source if available (stable across sessions),
-            # otherwise fall back to the DirectShow name
-            source = device_path if device_path else dshow_name
-            result.append({
-                "label": dshow_name,
-                "source": source,
-                "device_index": str(idx),
-            })
+    # 检查所有模型 session（analyzer.models 包含模型包装器对象）
+    models = getattr(analyzer, "models", {})
+    if isinstance(models, dict):
+        for model_name, model_wrapper in models.items():
+            try:
+                # 每个模型包装器有 .session 属性（onnxruntime.InferenceSession）
+                session = getattr(model_wrapper, "session", None)
+                if session is not None:
+                    providers = session.get_providers()
+                    is_cuda = "CUDAExecutionProvider" in providers
+                    if is_cuda:
+                        using_cuda = True
+                    icon = "✅ GPU" if is_cuda else "⚠️ CPU"
+                    print(f"  {icon}  {model_name} ({type(model_wrapper).__name__}): {providers}")
+                    if is_cuda:
+                        logger.info("✅ %s 使用 GPU 加速 (CUDA)", model_name)
+                    else:
+                        logger.warning("⚠️ %s 使用 CPU 计算 (Providers: %s)", model_name, providers)
+                else:
+                    print(f"  ❓ {model_name}: 无 session 属性")
+            except Exception as e:
+                print(f"  ❓ {model_name}: 无法获取 provider 信息 ({e})")
     else:
-        # Fallback: old method using WMI labels (may have order mismatch)
-        labels = _read_windows_camera_labels()
-        for idx in range(10):
-            cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
-            if not cap.isOpened():
-                cap.release()
-                continue
-            ok, frame = cap.read()
-            cap.release()
-            if not ok or frame is None:
-                continue
-            label = labels[idx] if idx < len(labels) else f"摄像头 {idx}"
-            result.append({"label": label, "source": label, "device_index": str(idx)})
+        # 回退：检查 analyzer.session（检测模型）
+        try:
+            providers = analyzer.session.get_providers()
+            using_cuda = "CUDAExecutionProvider" in providers
+            icon = "✅ GPU" if using_cuda else "⚠️ CPU"
+            print(f"  {icon}  detection: {providers}")
+        except Exception:
+            print("  ❓ 无法获取 provider 信息")
 
-        if not result:
-            for idx in range(10):
-                cap = cv2.VideoCapture(idx)
-                if not cap.isOpened():
-                    cap.release()
-                    continue
-                ok, frame = cap.read()
-                cap.release()
-                if ok and frame is not None:
-                    label = labels[idx] if idx < len(labels) else f"摄像头 {idx}"
-                    result.append({"label": label, "source": label, "device_index": str(idx)})
-
-    _CACHED_CAMERA_MAP = result
-    _CAMERA_MAP_TIMESTAMP = now
-    return result
+    print("=" * 60)
+    if using_cuda:
+        print("[ClassFocus] 🎉 人脸分析引擎使用 GPU 加速 (CUDA)")
+        logger.info("✅ 人脸分析引擎使用 GPU 加速 (CUDAExecutionProvider)")
+    else:
+        print("[ClassFocus] ⚠️ 人脸分析引擎使用 CPU 计算")
+        logger.warning("⚠️ 人脸分析引擎使用 CPU 计算")
+    print("=" * 60 + "\n")
 
 
 def _get_analyzer() -> FaceAnalysis:
@@ -159,13 +126,21 @@ def _get_analyzer() -> FaceAnalysis:
         if _ANALYZER is not None:
             return _ANALYZER
 
+        # 优先使用 GPU 加速，回退到 CPU
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        ctx_id = 0  # GPU 设备 ID，0 表示第一张 GPU
+
         analyzer = FaceAnalysis(
             name="buffalo_l",
-            providers=["CPUExecutionProvider"],
+            providers=providers,
             allowed_modules=["detection", "recognition", "landmark_3d_68"],
         )
-        analyzer.prepare(ctx_id=-1, det_size=(320, 320))
+        analyzer.prepare(ctx_id=ctx_id, det_size=(320, 320))
         _ANALYZER = analyzer
+
+        # 输出实际使用的执行提供者（确认 GPU/CPU）
+        logger = logging.getLogger("classfocus.vision")
+        _log_provider_info(analyzer, logger)
 
     return _ANALYZER
 
@@ -174,6 +149,15 @@ def _get_analyzer() -> FaceAnalysis:
 class FaceMatch:
     person: Person | None
     similarity: float
+
+
+@dataclass
+class FaceInfo:
+    """Single-call face detection result: bbox + embedding + landmarks."""
+    bbox: tuple[int, int, int, int]
+    embedding: np.ndarray | None
+    landmarks: np.ndarray | None
+    det_score: float
 
 
 class AvatarMatcher:
@@ -186,7 +170,7 @@ class AvatarMatcher:
         for person in people:
             if not person.id or not person.avatar_path:
                 continue
-            avatar_file = base_dir / person.avatar_path.lstrip("/").replace("/", "\\")
+            avatar_file = base_dir / Path(person.avatar_path.lstrip("/"))
             if not avatar_file.exists():
                 active_ids.add(person.id)
                 continue
@@ -211,28 +195,33 @@ class AvatarMatcher:
         for pid in stale_ids:
             self._embeddings.pop(pid, None)
 
+    def has_embeddings(self) -> bool:
+        return len(self._embeddings) > 0
+
+    def match_embedding(self, embedding: np.ndarray | None, people_by_id: dict[int, Person]) -> FaceMatch:
+        """Match a pre-computed embedding against avatar DB (no analyzer call)."""
+        if embedding is None or not self._embeddings:
+            return FaceMatch(person=None, similarity=0.0)
+        best_person: Person | None = None
+        best_score = 0.0
+        for pid, (_, emb) in self._embeddings.items():
+            person = people_by_id.get(pid)
+            if person is None:
+                continue
+            similarity = float(np.dot(embedding, emb))
+            if similarity > best_score:
+                best_score = similarity
+                best_person = person
+        if best_score < 0.22:
+            return FaceMatch(person=None, similarity=best_score)
+        return FaceMatch(person=best_person, similarity=best_score)
+
     def match(self, face_image: np.ndarray, people_by_id: dict[int, Person]) -> FaceMatch:
         analyzer = _get_analyzer()
         faces = analyzer.get(face_image)
         if not faces or not self._embeddings:
             return FaceMatch(person=None, similarity=0.0)
-
-        query_embedding = faces[0].normed_embedding
-
-        best_person: Person | None = None
-        best_score = 0.0
-        for pid, (_, embedding) in self._embeddings.items():
-            person = people_by_id.get(pid)
-            if person is None:
-                continue
-            similarity = float(np.dot(query_embedding, embedding))
-            if similarity > best_score:
-                best_score = similarity
-                best_person = person
-
-        if best_score < 0.22:
-            return FaceMatch(person=None, similarity=best_score)
-        return FaceMatch(person=best_person, similarity=best_score)
+        return self.match_embedding(faces[0].normed_embedding, people_by_id)
 
 
 def detect_faces(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
@@ -248,6 +237,207 @@ def detect_faces(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
         for face in faces
     ]
     return sorted(results, key=lambda item: item[0])
+
+
+def detect_faces_full(frame: np.ndarray) -> list[FaceInfo]:
+    """Single analyzer.get() returning bbox + embedding + landmarks for all faces.
+
+    Replaces the old pattern of calling analyzer.get() 3 times per face
+    (1x detection + 1x recognition + 1x landmarks). Now ONE call total.
+    """
+    analyzer = _get_analyzer()
+    faces = analyzer.get(frame)
+    results = [
+        FaceInfo(
+            bbox=(
+                max(0, int(face.bbox[0])),
+                max(0, int(face.bbox[1])),
+                int(face.bbox[2] - face.bbox[0]),
+                int(face.bbox[3] - face.bbox[1]),
+            ),
+            embedding=getattr(face, "normed_embedding", None),
+            landmarks=getattr(face, "landmark_3d_68", None),
+            det_score=float(getattr(face, "det_score", 0.0)),
+        )
+        for face in faces
+    ]
+    return sorted(results, key=lambda f: f.bbox[0])
+
+
+# ---------------------------------------------------------------------------
+# Body detection: YOLO person detector (with HOG fallback)
+# ---------------------------------------------------------------------------
+
+_HOG_DESCRIPTOR: cv2.HOGDescriptor | None = None
+_YOLO_MODEL: Any = None  # ultralytics YOLO model (lazy load)
+_YOLO_LOAD_ERROR: str | None = None  # track why YOLO failed to load
+
+
+def _get_hog() -> cv2.HOGDescriptor:
+    global _HOG_DESCRIPTOR
+    if _HOG_DESCRIPTOR is not None:
+        return _HOG_DESCRIPTOR
+    hog = cv2.HOGDescriptor()
+    hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+    _HOG_DESCRIPTOR = hog
+    return hog
+
+
+def _get_yolo() -> Any | None:
+    """Lazy-load YOLO model for person detection. Returns None on failure."""
+    global _YOLO_MODEL, _YOLO_LOAD_ERROR
+    if _YOLO_MODEL is not None:
+        return _YOLO_MODEL
+    if _YOLO_LOAD_ERROR is not None:
+        return None
+    try:
+        from ultralytics import YOLO
+        model = YOLO("yolo11n.pt")
+        _YOLO_MODEL = model
+        logger = logging.getLogger("classfocus.vision")
+        logger.info("✅ YOLO person detector loaded (yolo11n.pt)")
+        return model
+    except Exception as exc:
+        _YOLO_LOAD_ERROR = str(exc)
+        logger = logging.getLogger("classfocus.vision")
+        logger.warning("⚠️ YOLO model unavailable, falling back to HOG: %s", exc)
+        return None
+
+
+def detect_bodies(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """Detect human bodies (including from behind / seated / sleeping).
+
+    Priority: YOLOv11 nano → HOG fallback.
+    Returns list of (x, y, w, h) bounding boxes.
+    """
+    yolo = _get_yolo()
+    if yolo is not None:
+        return _detect_bodies_yolo(frame, yolo)
+    return _detect_bodies_hog(frame)
+
+
+def _detect_bodies_yolo(frame: np.ndarray, model: Any) -> list[tuple[int, int, int, int]]:
+    """YOLO-based person detection — handles all postures."""
+    results = model(frame, classes=[0], verbose=False, conf=0.35)
+    boxes = results[0].boxes
+    if boxes is None or len(boxes) == 0:
+        return []
+    xywh = boxes.xywh.cpu().numpy()
+    h, w = frame.shape[:2]
+    out = []
+    for cx, cy, bw, bh in xywh:
+        x = max(0, int(cx - bw / 2))
+        y = max(0, int(cy - bh / 2))
+        bw_i = min(int(bw), w - x)
+        bh_i = min(int(bh), h - y)
+        if bw_i * bh_i < 2000:
+            continue
+        out.append((x, y, bw_i, bh_i))
+    return out
+
+
+def _detect_bodies_hog(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """HOG-based body detection (legacy fallback)."""
+    h, w = frame.shape[:2]
+    scale = 1.0
+    if w > 640:
+        scale = 640.0 / w
+        small = cv2.resize(frame, (640, int(h * scale)))
+    else:
+        small = frame
+
+    hog = _get_hog()
+    rects, _ = hog.detectMultiScale(
+        small, winStride=(8, 8), padding=(4, 4), scale=1.05,
+    )
+    if rects is None or len(rects) == 0:
+        return []
+
+    results = []
+    for rx, ry, rw, rh in rects:
+        ow = int(rw / scale)
+        oh = int(rh / scale)
+        if ow * oh < 2000:
+            continue
+        results.append((int(rx / scale), int(ry / scale), ow, oh))
+    return results
+
+
+def expand_face_to_body(
+    face_bbox: tuple[int, int, int, int],
+    frame_shape: tuple[int, ...],
+) -> tuple[int, int, int, int]:
+    """Estimate body region from face bbox (expand downward & sideways)."""
+    fx, fy, fw, fh = face_bbox
+    h, w = frame_shape[:2]
+    cx = fx + fw // 2
+    bw = int(fw * 2.2)
+    bh = int(fh * 4.0)
+    bx = max(0, cx - bw // 2)
+    by = max(0, fy - int(fh * 0.3))
+    bx2 = min(w, bx + bw)
+    by2 = min(h, by + bh)
+    return (bx, by, bx2 - bx, by2 - by)
+
+
+def _iou(box_a: tuple[int, int, int, int], box_b: tuple[int, int, int, int]) -> float:
+    """Compute IoU between two (x, y, w, h) boxes."""
+    ax1, ay1, aw, ah = box_a
+    ax2, ay2 = ax1 + aw, ay1 + ah
+    bx1, by1, bw, bh = box_b
+    bx2, by2 = bx1 + bw, by1 + bh
+    ix1 = max(ax1, bx1)
+    iy1 = max(ay1, by1)
+    ix2 = min(ax2, bx2)
+    iy2 = min(ay2, by2)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    union = aw * ah + bw * bh - inter
+    return inter / max(union, 1)
+
+
+def associate_faces_to_bodies(
+    faces: list[FaceInfo],
+    bodies: list[tuple[int, int, int, int]],
+) -> list[tuple[FaceInfo | None, tuple[int, int, int, int] | None]]:
+    """Associate faces with bodies. Returns (face|None, body|None) pairs."""
+    if not faces and not bodies:
+        return []
+    matched_bodies: set[int] = set()
+    pairs: list[tuple[FaceInfo | None, tuple[int, int, int, int] | None]] = []
+
+    for face in faces:
+        best_bi = -1
+        best_iou = 0.0
+        for bi, body in enumerate(bodies):
+            if bi in matched_bodies:
+                continue
+            fx, fy, fw, fh = face.bbox
+            fcx = fx + fw / 2
+            fcy = fy + fh / 2
+            bx, by, bw, bh = body
+            # Face center inside body? Or decent IoU?
+            if bx <= fcx <= bx + bw and by <= fcy <= by + bh:
+                iou = _iou(face.bbox, body)
+                if iou >= best_iou:
+                    best_iou = iou
+                    best_bi = bi
+            elif best_bi < 0:
+                iou = _iou(face.bbox, body)
+                if iou > 0.01 and iou >= best_iou:
+                    best_iou = iou
+                    best_bi = bi
+        if best_bi >= 0:
+            matched_bodies.add(best_bi)
+            pairs.append((face, bodies[best_bi]))
+        else:
+            pairs.append((face, None))
+
+    for bi, body in enumerate(bodies):
+        if bi not in matched_bodies:
+            pairs.append((None, body))
+    return pairs
 
 
 # ---------------------------------------------------------------------------
@@ -348,14 +538,19 @@ def analyze_face_attention(face_image: np.ndarray) -> FaceAttention:
 
     f = faces[0]
     landmarks = getattr(f, "landmark_3d_68", None)
-    if landmarks is None or landmarks.shape != (68, 3):
-        # Landmark module unavailable – return neutral state
-        return FaceAttention(0.22, 0.22, 0.0, 0.0, 0.0, has_face=True)
+    return analyze_face_attention_from_landmarks(landmarks, face_image.shape)
 
+
+def analyze_face_attention_from_landmarks(
+    landmarks: np.ndarray | None,
+    frame_shape: tuple[int, ...],
+) -> FaceAttention:
+    """Extract attention from pre-computed landmarks (no analyzer call)."""
+    if landmarks is None or landmarks.shape != (68, 3):
+        return FaceAttention(0.22, 0.22, 0.0, 0.0, 0.0, has_face=True)
     ear_l = _compute_ear(landmarks, _LEFT_EYE_68)
     ear_r = _compute_ear(landmarks, _RIGHT_EYE_68)
-    pose = _estimate_head_pose(landmarks, face_image.shape)
-
+    pose = _estimate_head_pose(landmarks, frame_shape)
     return FaceAttention(
         ear_left=ear_l,
         ear_right=ear_r,
@@ -373,12 +568,20 @@ def estimate_focus_score(
 ) -> float:
     """Multi-signal focus score (8-98).
 
-    Signals & weights:
+    Per-component signals & weights:
       Head pose (yaw/pitch)   35 pts  – looking away / looking down penalised
       Eye openness (EAR)      25 pts  – closed / drowsy eyes penalised
       Face position           15 pts  – centred in frame scores higher
       Face size               15 pts  – reasonable face area scores higher
       Base (face detected)     8 pts
+
+    Global attention penalties (applied after per-component sum):
+      Looking away/down  ×(1 − pose_penalty×0.4)
+        – Ensures that significant head deviation alone (yaw > 15° or pitch > 10°)
+          can push the score below the default threshold of 60.
+      Closed eyes        ×0.6
+        – Ensures that drowsiness (EAR < 0.15) alone triggers low focus,
+          regardless of head pose or position.
     """
     height, width = frame_shape[:2]
     x, y, w, h = bbox
@@ -388,7 +591,8 @@ def estimate_focus_score(
     pitch_dev = abs(attention.pitch)
     yaw_penalty = max(0.0, yaw_dev - 15.0) / 30.0     # 0 ≤ yaw ≤ 15° → no penalty
     pitch_penalty = max(0.0, pitch_dev - 10.0) / 20.0  # 0 ≤ pitch ≤ 10° → no penalty
-    pose_score = 35.0 * (1.0 - min(1.0, yaw_penalty * 0.6 + pitch_penalty * 0.4))
+    pose_penalty = min(1.0, yaw_penalty * 0.6 + pitch_penalty * 0.4)
+    pose_score = 35.0 * (1.0 - pose_penalty)
 
     # 2. EAR score (0-25): open ≈ 0.30, closed < 0.15
     avg_ear = (attention.ear_left + attention.ear_right) / 2.0
@@ -409,6 +613,22 @@ def estimate_focus_score(
     base = 8.0 if attention.has_face else 0.0
 
     total = base + pose_score + ear_score + pos_score + size_score
+
+    # ── Global attention penalties ──────────────────────────────────────
+    # Single abnormal signal now has enough impact to push the score below
+    # the default focus_threshold (60), so that looking away OR closed eyes
+    # OR extreme head pitch alone triggers a low-focus alert.
+
+    # Head-pose global penalty: looking away / looking down reduces all
+    # signal contributions, not just the pose component.
+    if pose_penalty > 0:
+        total *= (1.0 - pose_penalty * 0.4)
+
+    # Closed-eyes global penalty: drowsiness is a strong negative signal
+    # that overrides other positive signals (position, size, etc.).
+    if avg_ear < 0.15:
+        total *= 0.6
+
     return round(float(np.clip(total, 8.0, 98.0)), 1)
 
 
@@ -418,6 +638,28 @@ def focus_level(score: float) -> str:
     if score >= 60:
         return "medium"
     return "low"
+
+
+def estimate_focus_score_no_face(
+    body_bbox: tuple[int, int, int, int] | None,
+    frame_shape: tuple[int, ...],
+) -> float:
+    """Focus score when a person's body is visible but face is not.
+
+    Looking down / back-turned / face occluded are all low-attention signals.
+    Returns a low score (10-25) that increases sustained_low streaks.
+    """
+    base = 12.0  # Very low base — face not visible is a strong negative signal
+    if body_bbox is not None:
+        # Body still in frame — person is present but inattentive
+        x, y, w, h = body_bbox
+        height, width = frame_shape[:2]
+        body_ratio = (w * h) / max(1, width * height)
+        # Larger body = closer = more confident the person is there
+        size_bonus = min(8.0, body_ratio * 400.0)
+        return round(float(np.clip(base + size_bonus, 10.0, 25.0)), 1)
+    # No body detected either — shouldn't reach here normally
+    return 5.0
 
 
 class FocusTracker:
@@ -454,58 +696,21 @@ class FocusTracker:
 
 
 def open_capture(source: str) -> cv2.VideoCapture:
+    """Open a video capture from a URL string, digit index, or device path.
+
+    Supports RTSP, HTTP, and local V4L2 sources on Linux.
+    Uses FFMPEG backend for network streams with minimal buffer for low latency.
+    """
     if not source.strip():
         return cv2.VideoCapture()
 
     if source.isdigit():
-        return cv2.VideoCapture(int(source), cv2.CAP_DSHOW)
+        cap = cv2.VideoCapture(int(source))
+    else:
+        cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
 
-    cam_map = _get_camera_map()
-
-    # 1) 精确匹配
-    for entry in cam_map:
-        if entry["source"] == source or entry["label"] == source:
-            device_index = int(entry.get("device_index", 0))
-            cap = cv2.VideoCapture(device_index, cv2.CAP_DSHOW)
-            if cap.isOpened():
-                return cap
-            cap.release()
-
-    # 2) 模糊匹配：保存的名称可能是设备名称的子串或反之
-    source_lower = source.lower()
-    for entry in cam_map:
-        label_lower = entry["label"].lower()
-        source_lower_cmp = entry["source"].lower()
-        if (source_lower in label_lower or label_lower in source_lower
-                or source_lower in source_lower_cmp or source_lower_cmp in source_lower):
-            device_index = int(entry.get("device_index", 0))
-            cap = cv2.VideoCapture(device_index, cv2.CAP_DSHOW)
-            if cap.isOpened():
-                return cap
-            cap.release()
-
-    return cv2.VideoCapture(source)
-
-
-def _find_camera_index_by_label(label: str) -> int | None:
-    cam_map = _get_camera_map()
-    # 精确匹配
-    for entry in cam_map:
-        if entry["source"] == label or entry["label"] == label:
-            return int(entry.get("device_index", 0))
-    # 模糊匹配
-    label_lower = label.lower()
-    for entry in cam_map:
-        entry_label = entry["label"].lower()
-        entry_source = entry["source"].lower()
-        if (label_lower in entry_label or entry_label in label_lower
-                or label_lower in entry_source or entry_source in label_lower):
-            return int(entry.get("device_index", 0))
-    return None
-
-
-def list_local_cameras() -> list[dict[str, str]]:
-    return _get_camera_map()
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return cap
 
 
 def capture_snapshot(source: str) -> bytes | None:
