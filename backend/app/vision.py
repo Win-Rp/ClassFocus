@@ -4,6 +4,7 @@ import ctypes
 import logging
 import os
 import sys
+from collections import deque
 
 
 def _preload_cuda_libs():
@@ -126,16 +127,36 @@ def _get_analyzer() -> FaceAnalysis:
         if _ANALYZER is not None:
             return _ANALYZER
 
+        # Prefer CUDA on the deployment server, but allow CPU fallback for
+        # development machines unless CLASSFOCUS_REQUIRE_CUDA=1 is set.
+        try:
+            import onnxruntime as ort
+            cuda_provider_available = "CUDAExecutionProvider" in ort.get_available_providers()
+        except Exception:
+            cuda_provider_available = False
+
+        if os.getenv("CLASSFOCUS_REQUIRE_CUDA", "0") == "1" and not cuda_provider_available:
+            try:
+                raise RuntimeError("CUDAExecutionProvider is not available")
+            except Exception as exc:
+                raise RuntimeError(
+                    "CLASSFOCUS_REQUIRE_CUDA=1 but onnxruntime-gpu CUDA provider "
+                    "is unavailable. Check NVIDIA driver, CUDA/cuDNN packages, and "
+                    "onnxruntime-gpu installation."
+                ) from exc
+
         # 优先使用 GPU 加速，回退到 CPU
         providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        ctx_id = 0  # GPU 设备 ID，0 表示第一张 GPU
+        ctx_id = int(os.getenv("CLASSFOCUS_FACE_DEVICE_ID", "0"))
+        default_det_size = "960" if cuda_provider_available else "640"
+        det_size = int(os.getenv("CLASSFOCUS_FACE_DET_SIZE", default_det_size))
 
         analyzer = FaceAnalysis(
             name="buffalo_l",
             providers=providers,
             allowed_modules=["detection", "recognition", "landmark_3d_68"],
         )
-        analyzer.prepare(ctx_id=ctx_id, det_size=(320, 320))
+        analyzer.prepare(ctx_id=ctx_id, det_size=(det_size, det_size))
         _ANALYZER = analyzer
 
         # 输出实际使用的执行提供者（确认 GPU/CPU）
@@ -149,6 +170,8 @@ def _get_analyzer() -> FaceAnalysis:
 class FaceMatch:
     person: Person | None
     similarity: float
+    margin: float = 0.0
+    ambiguous: bool = False
 
 
 @dataclass
@@ -163,6 +186,8 @@ class FaceInfo:
 class AvatarMatcher:
     def __init__(self) -> None:
         self._embeddings: dict[int, tuple[str, np.ndarray]] = {}
+        self._threshold = float(os.getenv("CLASSFOCUS_FACE_MATCH_THRESHOLD", "0.42"))
+        self._min_margin = float(os.getenv("CLASSFOCUS_FACE_MATCH_MARGIN", "0.06"))
 
     def refresh(self, people: Iterable[Person], base_dir: Path) -> None:
         analyzer = _get_analyzer()
@@ -173,6 +198,7 @@ class AvatarMatcher:
             avatar_file = base_dir / Path(person.avatar_path.lstrip("/"))
             if not avatar_file.exists():
                 active_ids.add(person.id)
+                self._embeddings.pop(person.id, None)
                 continue
 
             active_ids.add(person.id)
@@ -183,10 +209,12 @@ class AvatarMatcher:
 
             image = cv2.imread(str(avatar_file))
             if image is None:
+                self._embeddings.pop(person.id, None)
                 continue
 
             faces = analyzer.get(image)
-            if not faces:
+            if len(faces) != 1:
+                self._embeddings.pop(person.id, None)
                 continue
 
             self._embeddings[person.id] = (avatar_key, faces[0].normed_embedding)
@@ -202,19 +230,28 @@ class AvatarMatcher:
         """Match a pre-computed embedding against avatar DB (no analyzer call)."""
         if embedding is None or not self._embeddings:
             return FaceMatch(person=None, similarity=0.0)
-        best_person: Person | None = None
-        best_score = 0.0
+
+        candidates: list[tuple[float, Person]] = []
         for pid, (_, emb) in self._embeddings.items():
             person = people_by_id.get(pid)
             if person is None:
                 continue
             similarity = float(np.dot(embedding, emb))
-            if similarity > best_score:
-                best_score = similarity
-                best_person = person
-        if best_score < 0.22:
-            return FaceMatch(person=None, similarity=best_score)
-        return FaceMatch(person=best_person, similarity=best_score)
+            candidates.append((similarity, person))
+
+        if not candidates:
+            return FaceMatch(person=None, similarity=0.0)
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        best_score, best_person = candidates[0]
+        second_score = candidates[1][0] if len(candidates) > 1 else 0.0
+        margin = best_score - second_score
+
+        if best_score < self._threshold:
+            return FaceMatch(person=None, similarity=best_score, margin=margin)
+        if len(candidates) > 1 and margin < self._min_margin:
+            return FaceMatch(person=None, similarity=best_score, margin=margin, ambiguous=True)
+        return FaceMatch(person=best_person, similarity=best_score, margin=margin)
 
     def match(self, face_image: np.ndarray, people_by_id: dict[int, Person]) -> FaceMatch:
         analyzer = _get_analyzer()
@@ -271,6 +308,69 @@ def detect_faces_full(frame: np.ndarray) -> list[FaceInfo]:
 _HOG_DESCRIPTOR: cv2.HOGDescriptor | None = None
 _YOLO_MODEL: Any = None  # ultralytics YOLO model (lazy load)
 _YOLO_LOAD_ERROR: str | None = None  # track why YOLO failed to load
+_YOLO_DEVICE: str | None = None
+
+
+def _cuda_device_available() -> bool:
+    try:
+        import torch
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def _default_yolo_model_ref() -> str:
+    configured = os.getenv("CLASSFOCUS_YOLO_MODEL")
+    if configured:
+        return configured
+
+    # On the 5090 deployment server prefer a stronger model. On lightweight
+    # local machines keep the repository's nano model to avoid surprise downloads.
+    if _cuda_device_available():
+        return "yolo11m.pt"
+
+    local_model = Path(__file__).resolve().parent.parent / "yolo11n.pt"
+    return str(local_model) if local_model.exists() else "yolo11n.pt"
+
+
+def _get_yolo_device() -> str:
+    global _YOLO_DEVICE
+    if _YOLO_DEVICE is not None:
+        return _YOLO_DEVICE
+    configured = os.getenv("CLASSFOCUS_YOLO_DEVICE")
+    if configured:
+        _YOLO_DEVICE = configured
+    else:
+        _YOLO_DEVICE = "cuda:0" if _cuda_device_available() else "cpu"
+    return _YOLO_DEVICE
+
+
+def runtime_acceleration_status() -> dict[str, Any]:
+    """Return lightweight provider/device diagnostics without loading models."""
+    try:
+        import onnxruntime as ort
+        onnx_providers = list(ort.get_available_providers())
+    except Exception as exc:
+        onnx_providers = [f"unavailable: {exc}"]
+
+    torch_cuda = False
+    torch_device_name: str | None = None
+    try:
+        import torch
+        torch_cuda = bool(torch.cuda.is_available())
+        if torch_cuda:
+            torch_device_name = torch.cuda.get_device_name(0)
+    except Exception:
+        pass
+
+    return {
+        "onnxProviders": onnx_providers,
+        "onnxCuda": "CUDAExecutionProvider" in onnx_providers,
+        "torchCuda": torch_cuda,
+        "torchDeviceName": torch_device_name,
+        "yoloDevice": _get_yolo_device(),
+        "cudaRequired": os.getenv("CLASSFOCUS_REQUIRE_CUDA", "0") == "1",
+    }
 
 
 def _get_hog() -> cv2.HOGDescriptor:
@@ -292,10 +392,11 @@ def _get_yolo() -> Any | None:
         return None
     try:
         from ultralytics import YOLO
-        model = YOLO("yolo11n.pt")
+        model_ref = _default_yolo_model_ref()
+        model = YOLO(model_ref)
         _YOLO_MODEL = model
         logger = logging.getLogger("classfocus.vision")
-        logger.info("✅ YOLO person detector loaded (yolo11n.pt)")
+        logger.info("✅ YOLO person detector loaded (%s) on %s", model_ref, _get_yolo_device())
         return model
     except Exception as exc:
         _YOLO_LOAD_ERROR = str(exc)
@@ -307,7 +408,7 @@ def _get_yolo() -> Any | None:
 def detect_bodies(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
     """Detect human bodies (including from behind / seated / sleeping).
 
-    Priority: YOLOv11 nano → HOG fallback.
+    Priority: YOLOv11/engine → HOG fallback.
     Returns list of (x, y, w, h) bounding boxes.
     """
     yolo = _get_yolo()
@@ -318,7 +419,18 @@ def detect_bodies(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
 
 def _detect_bodies_yolo(frame: np.ndarray, model: Any) -> list[tuple[int, int, int, int]]:
     """YOLO-based person detection — handles all postures."""
-    results = model(frame, classes=[0], verbose=False, conf=0.35)
+    device = _get_yolo_device()
+    conf = float(os.getenv("CLASSFOCUS_YOLO_CONF", "0.35"))
+    use_half = device.startswith("cuda") and os.getenv("CLASSFOCUS_YOLO_HALF", "1") != "0"
+    default_imgsz = "960" if device.startswith("cuda") else "640"
+    imgsz = int(os.getenv("CLASSFOCUS_YOLO_IMGSZ", default_imgsz))
+    try:
+        results = model.predict(
+            frame, classes=[0], verbose=False, conf=conf,
+            device=device, half=use_half, imgsz=imgsz,
+        )
+    except TypeError:
+        results = model(frame, classes=[0], verbose=False, conf=conf)
     boxes = results[0].boxes
     if boxes is None or len(boxes) == 0:
         return []
@@ -547,7 +659,7 @@ def analyze_face_attention_from_landmarks(
 ) -> FaceAttention:
     """Extract attention from pre-computed landmarks (no analyzer call)."""
     if landmarks is None or landmarks.shape != (68, 3):
-        return FaceAttention(0.22, 0.22, 0.0, 0.0, 0.0, has_face=True)
+        return FaceAttention(0.0, 0.0, 0.0, 0.0, 0.0, has_face=False)
     ear_l = _compute_ear(landmarks, _LEFT_EYE_68)
     ear_r = _compute_ear(landmarks, _RIGHT_EYE_68)
     pose = _estimate_head_pose(landmarks, frame_shape)
@@ -566,68 +678,39 @@ def estimate_focus_score(
     bbox: tuple[int, int, int, int],
     attention: FaceAttention,
 ) -> float:
-    """Multi-signal focus score (8-98).
+    """Estimate attention from face-only signals.
 
-    Per-component signals & weights:
-      Head pose (yaw/pitch)   35 pts  – looking away / looking down penalised
-      Eye openness (EAR)      25 pts  – closed / drowsy eyes penalised
-      Face position           15 pts  – centred in frame scores higher
-      Face size               15 pts  – reasonable face area scores higher
-      Base (face detected)     8 pts
-
-    Global attention penalties (applied after per-component sum):
-      Looking away/down  ×(1 − pose_penalty×0.4)
-        – Ensures that significant head deviation alone (yaw > 15° or pitch > 10°)
-          can push the score below the default threshold of 60.
-      Closed eyes        ×0.6
-        – Ensures that drowsiness (EAR < 0.15) alone triggers low focus,
-          regardless of head pose or position.
+    The old implementation penalized face position and face size, which made
+    back-row/edge-seat students look "less focused" even when they were facing
+    forward. This score intentionally uses only attention evidence:
+    head yaw/pitch and eye openness. Temporal gating happens in
+    AttentionStateTracker, so a single blink or short glance is not an alert.
     """
-    height, width = frame_shape[:2]
-    x, y, w, h = bbox
+    _ = frame_shape, bbox  # kept for API compatibility with older callers
+    if not attention.has_face:
+        return 55.0
 
-    # 1. Head pose score (0-35)
     yaw_dev = abs(attention.yaw)
     pitch_dev = abs(attention.pitch)
-    yaw_penalty = max(0.0, yaw_dev - 15.0) / 30.0     # 0 ≤ yaw ≤ 15° → no penalty
-    pitch_penalty = max(0.0, pitch_dev - 10.0) / 20.0  # 0 ≤ pitch ≤ 10° → no penalty
-    pose_penalty = min(1.0, yaw_penalty * 0.6 + pitch_penalty * 0.4)
-    pose_score = 35.0 * (1.0 - pose_penalty)
-
-    # 2. EAR score (0-25): open ≈ 0.30, closed < 0.15
     avg_ear = (attention.ear_left + attention.ear_right) / 2.0
-    ear_score = 25.0 * float(np.clip((avg_ear - 0.15) / 0.10, 0.0, 1.0))
 
-    # 3. Position score (0-15)
-    center_x = x + w / 2.0
-    center_y = y + h / 2.0
-    dist_x = abs(center_x - width / 2.0) / max(width / 2.0, 1.0)
-    dist_y = abs(center_y - height / 2.0) / max(height / 2.0, 1.0)
-    pos_score = max(0.0, 15.0 - (dist_x * 8.0 + dist_y * 7.0))
+    def ramp(value: float, start: float, end: float) -> float:
+        return float(np.clip((value - start) / max(end - start, 1e-6), 0.0, 1.0))
 
-    # 4. Size score (0-15)
-    face_ratio = (w * h) / max(1, width * height)
-    size_score = min(15.0, face_ratio * 600.0)
+    yaw_penalty = ramp(yaw_dev, 24.0, 50.0) * 42.0
+    pitch_penalty = ramp(pitch_dev, 24.0, 48.0) * 38.0
 
-    # 5. Base
-    base = 8.0 if attention.has_face else 0.0
+    if avg_ear >= 0.20:
+        eye_penalty = 0.0
+    elif avg_ear >= 0.16:
+        eye_penalty = ramp(0.20 - avg_ear, 0.0, 0.04) * 22.0
+    else:
+        eye_penalty = 38.0 + ramp(0.16 - avg_ear, 0.0, 0.06) * 17.0
 
-    total = base + pose_score + ear_score + pos_score + size_score
+    total = 92.0 - yaw_penalty - pitch_penalty - eye_penalty
 
-    # ── Global attention penalties ──────────────────────────────────────
-    # Single abnormal signal now has enough impact to push the score below
-    # the default focus_threshold (60), so that looking away OR closed eyes
-    # OR extreme head pitch alone triggers a low-focus alert.
-
-    # Head-pose global penalty: looking away / looking down reduces all
-    # signal contributions, not just the pose component.
-    if pose_penalty > 0:
-        total *= (1.0 - pose_penalty * 0.4)
-
-    # Closed-eyes global penalty: drowsiness is a strong negative signal
-    # that overrides other positive signals (position, size, etc.).
-    if avg_ear < 0.15:
-        total *= 0.6
+    if yaw_dev < 14.0 and pitch_dev < 14.0 and avg_ear >= 0.22:
+        total += 4.0
 
     return round(float(np.clip(total, 8.0, 98.0)), 1)
 
@@ -644,55 +727,208 @@ def estimate_focus_score_no_face(
     body_bbox: tuple[int, int, int, int] | None,
     frame_shape: tuple[int, ...],
 ) -> float:
-    """Focus score when a person's body is visible but face is not.
+    """Neutral placeholder score when body is visible but face is not.
 
-    Looking down / back-turned / face occluded are all low-attention signals.
-    Returns a low score (10-25) that increases sustained_low streaks.
+    A hidden face is an observability problem, not proof of low focus. The
+    analysis engine now uses a dedicated face-hidden timer and does not feed
+    this value into low-focus detection.
     """
-    base = 12.0  # Very low base — face not visible is a strong negative signal
-    if body_bbox is not None:
-        # Body still in frame — person is present but inattentive
-        x, y, w, h = body_bbox
-        height, width = frame_shape[:2]
-        body_ratio = (w * h) / max(1, width * height)
-        # Larger body = closer = more confident the person is there
-        size_bonus = min(8.0, body_ratio * 400.0)
-        return round(float(np.clip(base + size_bonus, 10.0, 25.0)), 1)
-    # No body detected either — shouldn't reach here normally
-    return 5.0
+    _ = body_bbox, frame_shape
+    return 62.0
 
 
-class FocusTracker:
-    """Per-person EMA focus score tracker with sustained-low detection.
+@dataclass
+class AttentionDecision:
+    focus_score: float
+    is_low: bool
+    evidence: str | None
+    evidence_seconds: float
 
-    Smooths raw per-frame scores via exponential moving average and only
-    flags 'focus_low' after *sustained_low_frames* consecutive low readings,
-    preventing momentary head turns from triggering false alerts.
+
+class AttentionStateTracker:
+    """Time-based anti-false-positive state machine per student.
+
+    It separates observable behavior from final alerting:
+    - looking away/down and closed eyes are evidence labels;
+    - only sustained evidence becomes focus_low;
+    - face hidden is tracked separately and never becomes low focus by itself.
     """
 
-    def __init__(self, alpha: float = 0.35, sustained_low_frames: int = 3) -> None:
+    def __init__(self, alpha: float = 0.25) -> None:
         self._ema: float | None = None
         self._alpha = alpha
-        self._low_streak = 0
-        self._sustained_threshold = sustained_low_frames
+        self._evidence: str | None = None
+        self._evidence_since: float | None = None
+        self._normal_since: float | None = None
+        self._face_hidden_since: float | None = None
+        self._pose_samples: deque[tuple[float, float]] = deque(maxlen=12)
+        self._baseline_yaw = 0.0
+        self._baseline_pitch = 0.0
+        self._pose_calibrated = False
+        self._pose_calibration_started_at: float | None = None
 
-    def update(self, raw_score: float, focus_threshold: float) -> tuple[float, bool]:
-        """Feed a raw score, return (smoothed_score, is_sustained_low)."""
+    @property
+    def current_score(self) -> float | None:
+        return round(self._ema, 1) if self._ema is not None else None
+
+    @property
+    def face_hidden_since(self) -> float | None:
+        return self._face_hidden_since
+
+    @property
+    def pose_calibrated(self) -> bool:
+        return self._pose_calibrated
+
+    def normalize_attention(self, attention: FaceAttention, *, now: float) -> FaceAttention:
+        """Remove the student's small, stable camera/seat pose offset.
+
+        Only near-forward, open-eye samples participate. Large turns and clear
+        downward poses are deliberately excluded so inattentive behavior cannot
+        become the learned baseline.
+        """
+        if not attention.has_face:
+            return attention
+
+        avg_ear = (attention.ear_left + attention.ear_right) / 2.0
+        if not self._pose_calibrated:
+            if avg_ear >= 0.18 and abs(attention.yaw) <= 30.0 and abs(attention.pitch) <= 20.0:
+                if self._pose_calibration_started_at is None:
+                    self._pose_calibration_started_at = now
+                self._pose_samples.append((attention.yaw, attention.pitch))
+            else:
+                self._pose_samples.clear()
+                self._pose_calibration_started_at = None
+            calibration_elapsed = (
+                now - self._pose_calibration_started_at
+                if self._pose_calibration_started_at is not None
+                else 0.0
+            )
+            if len(self._pose_samples) >= self._pose_samples.maxlen and calibration_elapsed >= 8.0:
+                samples = np.asarray(self._pose_samples, dtype=np.float32)
+                self._baseline_yaw = float(np.clip(np.median(samples[:, 0]), -20.0, 20.0))
+                self._baseline_pitch = float(np.clip(np.median(samples[:, 1]), -12.0, 12.0))
+                self._pose_calibrated = True
+        else:
+            relative_yaw = attention.yaw - self._baseline_yaw
+            relative_pitch = attention.pitch - self._baseline_pitch
+            if avg_ear >= 0.18 and abs(relative_yaw) <= 10.0 and abs(relative_pitch) <= 8.0:
+                adapt = 0.01
+                self._baseline_yaw = float(np.clip(
+                    (1.0 - adapt) * self._baseline_yaw + adapt * attention.yaw, -20.0, 20.0,
+                ))
+                self._baseline_pitch = float(np.clip(
+                    (1.0 - adapt) * self._baseline_pitch + adapt * attention.pitch, -12.0, 12.0,
+                ))
+
+        return FaceAttention(
+            ear_left=attention.ear_left,
+            ear_right=attention.ear_right,
+            yaw=attention.yaw - self._baseline_yaw,
+            pitch=attention.pitch - self._baseline_pitch,
+            roll=attention.roll,
+            has_face=attention.has_face,
+        )
+
+    def update_face(
+        self,
+        raw_score: float,
+        focus_threshold: float,
+        attention: FaceAttention,
+        *,
+        now: float,
+        low_duration_seconds: int,
+        allow_alert: bool = True,
+    ) -> AttentionDecision:
+        self._face_hidden_since = None
         if self._ema is None:
             self._ema = raw_score
         else:
             self._ema = self._alpha * raw_score + (1.0 - self._alpha) * self._ema
 
-        if self._ema < focus_threshold:
-            self._low_streak += 1
-        else:
-            self._low_streak = 0
+        if not allow_alert:
+            self._evidence = None
+            self._evidence_since = None
+            self._normal_since = now
+            return AttentionDecision(round(self._ema, 1), False, None, 0.0)
 
-        return round(self._ema, 1), self._low_streak >= self._sustained_threshold
+        evidence = self._dominant_evidence(raw_score, focus_threshold, attention)
+        if evidence is None:
+            if self._normal_since is None:
+                self._normal_since = now
+            if now - self._normal_since >= 2.0:
+                self._evidence = None
+                self._evidence_since = None
+            return AttentionDecision(round(self._ema, 1), False, None, 0.0)
+
+        self._normal_since = None
+        if evidence != self._evidence:
+            self._evidence = evidence
+            self._evidence_since = now
+
+        evidence_since = self._evidence_since if self._evidence_since is not None else now
+        elapsed = now - evidence_since
+        required = self._required_seconds(evidence, low_duration_seconds)
+        return AttentionDecision(
+            focus_score=round(self._ema, 1),
+            is_low=elapsed >= required,
+            evidence=evidence,
+            evidence_seconds=round(elapsed, 1),
+        )
+
+    def update_face_hidden(self, *, now: float, grace_seconds: int) -> tuple[str, float]:
+        self._evidence = None
+        self._evidence_since = None
+        self._normal_since = None
+        if not self._pose_calibrated:
+            self._pose_samples.clear()
+            self._pose_calibration_started_at = None
+        if self._face_hidden_since is None:
+            self._face_hidden_since = now
+        elapsed = now - self._face_hidden_since
+        if elapsed >= grace_seconds:
+            return "face_not_visible", round(elapsed, 1)
+        return "temporarily_unobservable", round(elapsed, 1)
 
     def reset(self) -> None:
         self._ema = None
-        self._low_streak = 0
+        self._evidence = None
+        self._evidence_since = None
+        self._normal_since = None
+        self._face_hidden_since = None
+        if not self._pose_calibrated:
+            self._pose_samples.clear()
+            self._pose_calibration_started_at = None
+
+    @staticmethod
+    def _dominant_evidence(
+        raw_score: float,
+        focus_threshold: float,
+        attention: FaceAttention,
+    ) -> str | None:
+        avg_ear = (attention.ear_left + attention.ear_right) / 2.0
+        yaw_dev = abs(attention.yaw)
+        pitch_dev = abs(attention.pitch)
+
+        if avg_ear < 0.145:
+            return "eyes_closed"
+        if yaw_dev >= 36.0:
+            return "looking_away"
+        if pitch_dev >= 34.0:
+            return "looking_down"
+        if raw_score < focus_threshold:
+            return "low_face_score"
+        return None
+
+    @staticmethod
+    def _required_seconds(evidence: str, low_duration_seconds: int) -> float:
+        base = max(8.0, float(low_duration_seconds))
+        if evidence == "eyes_closed":
+            return max(8.0, base * 0.6)
+        if evidence == "looking_away":
+            return max(12.0, base * 0.75)
+        if evidence == "looking_down":
+            return max(18.0, base)
+        return base
 
 
 def open_capture(source: str) -> cv2.VideoCapture:
@@ -707,7 +943,23 @@ def open_capture(source: str) -> cv2.VideoCapture:
     if source.isdigit():
         cap = cv2.VideoCapture(int(source))
     else:
-        cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+        cap = None
+        if os.getenv("CLASSFOCUS_OPENCV_HW_ACCEL", "1") != "0":
+            hw_accel_prop = getattr(cv2, "CAP_PROP_HW_ACCELERATION", None)
+            hw_accel_any = getattr(cv2, "VIDEO_ACCELERATION_ANY", None)
+            if hw_accel_prop is not None and hw_accel_any is not None:
+                try:
+                    cap = cv2.VideoCapture(
+                        source,
+                        cv2.CAP_FFMPEG,
+                        [int(hw_accel_prop), int(hw_accel_any)],
+                    )
+                except (TypeError, cv2.error):
+                    cap = None
+        if cap is None or not cap.isOpened():
+            if cap is not None:
+                cap.release()
+            cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
 
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     return cap

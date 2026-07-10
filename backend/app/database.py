@@ -40,6 +40,7 @@ def get_session():
 
 def init_db() -> None:
     SQLModel.metadata.create_all(engine)
+    ensure_schema_columns()
 
     with Session(engine) as session:
         setting = session.exec(select(SystemSetting)).first()
@@ -48,6 +49,34 @@ def init_db() -> None:
         session.commit()
         cleanup_demo_data(session)
         session.commit()
+
+
+def ensure_schema_columns() -> None:
+    """Add newly introduced settings columns to an existing SQLite database.
+
+    SQLModel/SQLAlchemy's create_all creates missing tables but intentionally
+    does not alter existing tables. The project is commonly deployed with a
+    persistent SQLite file, so we keep a tiny idempotent migration here for the
+    operational settings that drive the new alert state machine.
+    """
+    additions = {
+        "focus_low_duration_seconds": "INTEGER NOT NULL DEFAULT 20",
+        "face_missing_grace_seconds": "INTEGER NOT NULL DEFAULT 20",
+        "unauthorized_confirm_seconds": "INTEGER NOT NULL DEFAULT 5",
+        "unauthorized_min_hits": "INTEGER NOT NULL DEFAULT 4",
+        "class_schedule_enabled": "BOOLEAN NOT NULL DEFAULT 0",
+        "class_start_time": "VARCHAR NOT NULL DEFAULT '08:00'",
+        "class_end_time": "VARCHAR NOT NULL DEFAULT '18:00'",
+    }
+
+    with engine.begin() as connection:
+        existing = {
+            row[1]
+            for row in connection.exec_driver_sql("PRAGMA table_info(systemsetting)").fetchall()
+        }
+        for column, ddl in additions.items():
+            if column not in existing:
+                connection.exec_driver_sql(f"ALTER TABLE systemsetting ADD COLUMN {column} {ddl}")
 
 
 def get_settings(session: Session) -> SystemSetting:

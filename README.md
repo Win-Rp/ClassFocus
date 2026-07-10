@@ -6,7 +6,9 @@
 
 - **实时视频监控** — 单路高清摄像头接入，实时展示带标注的分析画面
 - **人脸身份识别** — 基于 InsightFace 的底库匹配，区分教员/学员/非授权人员
-- **专注度分析** — 依据面部可见性、画面位置、人脸占比等信号计算学员个体专注度评分
+- **专注度分析** — 依据头部朝向、持续低头、持续闭眼等可观察证据进行时间判定，并通过个人姿态基线降低座位视角误差
+- **身份连续性** — 人脸暂时不可识别时，以 ByteTrack 身体轨迹和短时位置历史维持学员身份，不立即判为未授权人员
+- **抗误报状态机** — 眨眼、短暂转头、低头拿东西只记录为瞬时证据，达到持续时长后才告警
 - **离岗/脱岗检测** — 学员离开工位或教员长时间不在区域时自动告警
 - **异常告警与留痕** — 本地弹窗提示 + 异常截图保存 + 结构化记录查询
 - **人员与设备管理** — 人员底库维护、摄像头配置、分析阈值配置
@@ -18,7 +20,7 @@
 | 前端 | React 18 + TypeScript + Vite + Zustand + Tailwind CSS |
 | 后端 | Python 3.11 + FastAPI + Uvicorn |
 | 数据库 | SQLite (SQLModel ORM) |
-| 视频处理 | OpenCV + pygrabber (DirectShow 设备枚举) |
+| 视频处理 | OpenCV + Ultralytics YOLO + Supervision ByteTrack |
 | 人脸算法 | InsightFace (buffalo_l 模型, 检测 + 识别) |
 | 实时通信 | WebSocket + MJPEG 视频流 |
 
@@ -56,7 +58,8 @@ ClassFocus/
 
 - Python 3.11+
 - Node.js 18+
-- Windows 操作系统 (摄像头采集依赖 DirectShow)
+- NVIDIA 服务器部署建议使用 Linux、支持当前显卡的 NVIDIA 驱动与 CUDA 版 PyTorch
+- CPU 环境可以启动，但生产环境建议设置 `CLASSFOCUS_REQUIRE_CUDA=1`，避免静默回退到 CPU
 
 ### 后端启动
 
@@ -68,6 +71,30 @@ linux:source .venv/bin/activate
 pip install -r requirements.txt
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8585
 ```
+
+### RTX 5090 服务器建议配置
+
+先根据服务器驱动安装兼容的 CUDA 版 PyTorch，再安装本项目依赖。不要仅依赖 `pip install ultralytics` 自动选择 PyTorch，否则可能安装到 CPU 构建。
+
+```bash
+export CLASSFOCUS_REQUIRE_CUDA=1
+export CLASSFOCUS_YOLO_DEVICE=cuda:0
+export CLASSFOCUS_YOLO_MODEL=yolo11m.pt
+export CLASSFOCUS_YOLO_HALF=1
+export CLASSFOCUS_YOLO_IMGSZ=960
+export CLASSFOCUS_FACE_DEVICE_ID=0
+export CLASSFOCUS_FACE_DET_SIZE=960
+export CLASSFOCUS_FACE_MATCH_THRESHOLD=0.42
+export CLASSFOCUS_FACE_MATCH_MARGIN=0.06
+export CLASSFOCUS_ANALYSIS_FPS=4
+export CLASSFOCUS_MAX_FRAME_WIDTH=1920
+export CLASSFOCUS_OPENCV_HW_ACCEL=1
+uvicorn app.main:app --host 0.0.0.0 --port 8585
+```
+
+启动后访问 `GET /api/health`，确认 `acceleration.onnxCuda=true`、`acceleration.torchCuda=true`、`acceleration.yoloDevice=cuda:0`，并核对 `torchDeviceName` 为实际 5090。若生产环境设置了 `CLASSFOCUS_REQUIRE_CUDA=1`，人脸 CUDA Provider 不可用时会直接报错，不会静默降级。
+
+模型与推理环境也可按现场效果调整：远排小人脸识别不足时优先提高 `CLASSFOCUS_FACE_DET_SIZE` 和摄像头有效像素；人员漏检时提高 `CLASSFOCUS_YOLO_IMGSZ`；吞吐不足时先降低分析帧率或输入尺寸。程序的持续判定使用真实时间，不依赖固定帧数。
 
 ### 前端启动
 
@@ -127,18 +154,58 @@ npm run dev
 | `focus_threshold` | 60 | 专注度异常阈值 (低于此值触发告警) |
 | `leave_duration_seconds` | 10 | 学员离岗判定秒数 |
 | `absence_duration_seconds` | 15 | 教员脱岗判定秒数 |
+| `focus_low_duration_seconds` | 20 | 低专注证据持续确认基准时长 |
+| `face_missing_grace_seconds` | 20 | 已知人员面部不可见的宽限时长 |
+| `unauthorized_confirm_seconds` | 5 | 未知人员持续出现确认时长 |
+| `unauthorized_min_hits` | 4 | 未知人员确认所需最少检测次数 |
+| `class_schedule_enabled` | false | 是否仅在上课时间执行专注/离岗/缺席规则 |
+| `class_start_time` | 08:00 | 每日上课开始时间 |
+| `class_end_time` | 18:00 | 每日上课结束时间，支持跨午夜时段 |
 | `alert_popup_enabled` | true | 是否启用本地弹窗预警 |
 
 ## 异常类型
 
 | 编码 | 名称 | 触发条件 |
 |------|------|----------|
-| A01 | 非授权人员 | 画面中出现未登记人员 |
-| A02 | 专注度异常 | 学员专注度持续低于阈值 |
+| A01 | 非授权人员 | 同一未知轨迹持续出现并达到时间与命中次数 |
+| A02 | 专注度异常 | 学员低头、转头、闭眼等证据达到对应持续时间 |
 | A03 | 离岗异常 | 学员离开工位超过设定时长 |
 | A04 | 脱岗异常 | 教员长时间不在有效区域 |
 | A05 | 设备异常 | 摄像头掉线/视频中断/无有效画面 |
+| A06 | 面部不可见 | 身体轨迹仍属于已知学员，但面部长时间不可观察；该状态不等同于低专注 |
+
+## 服务器验收重点
+
+建议使用真实教室录像逐项验证并记录误报率：正常听课、单次眨眼、连续眨眼、短时闭眼、持续闭眼、短时低头取物、持续低头、左右转头、遮挡后恢复、学员转身、人脸丢失但身体轨迹连续、学员离开后陌生人坐入原位置、未知人员短暂经过与持续停留。阈值应基于现场摄像机角度和样本统计调整，不建议只凭单段视频确定。
 
 ## 版本
 
 当前版本：**算法验证版** — 单教室、单视频源、本地闭环验证。
+
+## 服务器部署环境变量
+
+如果你准备在 NVIDIA 服务器上部署，建议使用下面这组环境变量：
+
+```bash
+export CLASSFOCUS_REQUIRE_CUDA=1
+export CLASSFOCUS_YOLO_DEVICE=cuda:0
+export CLASSFOCUS_YOLO_MODEL=yolo11m.pt
+export CLASSFOCUS_YOLO_HALF=1
+export CLASSFOCUS_YOLO_IMGSZ=960
+export CLASSFOCUS_FACE_DET_SIZE=960
+export CLASSFOCUS_ANALYSIS_FPS=4
+export CLASSFOCUS_MAX_FRAME_WIDTH=1920
+```
+
+这些参数分别表示：
+
+- `CLASSFOCUS_REQUIRE_CUDA=1`：强制使用 GPU，避免静默降级到 CPU
+- `CLASSFOCUS_YOLO_DEVICE=cuda:0`：指定 YOLO 使用第一块显卡
+- `CLASSFOCUS_YOLO_MODEL=yolo11m.pt`：使用更强的检测模型，适合服务器推理
+- `CLASSFOCUS_YOLO_HALF=1`：启用半精度，降低显存占用
+- `CLASSFOCUS_YOLO_IMGSZ=960`：提高人员检测输入分辨率，利于远距离小目标
+- `CLASSFOCUS_FACE_DET_SIZE=960`：提高人脸检测输入尺寸，利于远距离识别
+- `CLASSFOCUS_ANALYSIS_FPS=4`：降低分析帧率，减少重复推理
+- `CLASSFOCUS_MAX_FRAME_WIDTH=1920`：限制分析输入最大宽度，避免超大画面拖慢系统
+
+启动后建议访问 `GET /api/health`，确认 `acceleration.onnxCuda=true`、`acceleration.torchCuda=true`、`acceleration.yoloDevice=cuda:0`，并核对 `torchDeviceName` 是否是实际服务器 GPU。若设置了 `CLASSFOCUS_REQUIRE_CUDA=1`，但人脸 CUDA Provider 不可用，程序会直接报错，不会悄悄回退到 CPU。

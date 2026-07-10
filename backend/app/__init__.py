@@ -1,1 +1,2 @@
-# ClassFocus backend package
+"""ClassFocus backend package."""
+

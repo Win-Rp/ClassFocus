@@ -12,6 +12,13 @@ export function SettingsPage() {
   const [focusThreshold, setFocusThreshold] = useState(60);
   const [leaveDuration, setLeaveDuration] = useState(10);
   const [absenceDuration, setAbsenceDuration] = useState(15);
+  const [focusLowDuration, setFocusLowDuration] = useState(20);
+  const [faceMissingGrace, setFaceMissingGrace] = useState(20);
+  const [unauthorizedConfirm, setUnauthorizedConfirm] = useState(5);
+  const [unauthorizedMinHits, setUnauthorizedMinHits] = useState(4);
+  const [classScheduleEnabled, setClassScheduleEnabled] = useState(false);
+  const [classStartTime, setClassStartTime] = useState("08:00");
+  const [classEndTime, setClassEndTime] = useState("18:00");
   const [popupEnabled, setPopupEnabled] = useState(true);
   const [cameraTestResult, setCameraTestResult] = useState<string | null>(null);
 
@@ -23,6 +30,13 @@ export function SettingsPage() {
     setFocusThreshold(settings.focus_threshold);
     setLeaveDuration(settings.leave_duration_seconds);
     setAbsenceDuration(settings.absence_duration_seconds);
+    setFocusLowDuration(settings.focus_low_duration_seconds ?? 20);
+    setFaceMissingGrace(settings.face_missing_grace_seconds ?? 20);
+    setUnauthorizedConfirm(settings.unauthorized_confirm_seconds ?? 5);
+    setUnauthorizedMinHits(settings.unauthorized_min_hits ?? 4);
+    setClassScheduleEnabled(settings.class_schedule_enabled ?? false);
+    setClassStartTime(settings.class_start_time ?? "08:00");
+    setClassEndTime(settings.class_end_time ?? "18:00");
     setPopupEnabled(settings.alert_popup_enabled);
   }, [settings]);
 
@@ -81,11 +95,47 @@ export function SettingsPage() {
             <RangeField
               label="专注度阈值"
               unit="分"
-              description="学员专注度评分低于此值时触发告警。评分范围 8–98，值越低越容易触发。建议 60。"
+              description="只作为行为状态机的评分参考；是否告警还要看持续时长。建议 60。"
               value={focusThreshold}
               onChange={setFocusThreshold}
               min={20}
               max={100}
+            />
+            <RangeField
+              label="低专注持续确认"
+              unit="秒"
+              description="东张西望、低头、闭眼等证据持续超过该时长才告警，避免眨眼/捡东西误报。建议 20。"
+              value={focusLowDuration}
+              onChange={setFocusLowDuration}
+              min={8}
+              max={90}
+            />
+            <RangeField
+              label="面部不可见宽限"
+              unit="秒"
+              description="身体还在但看不到脸时，先维持身份并标记暂不可观察；超过该时长才提示。建议 20。"
+              value={faceMissingGrace}
+              onChange={setFaceMissingGrace}
+              min={5}
+              max={60}
+            />
+            <RangeField
+              label="未授权确认"
+              unit="秒"
+              description="未知人员持续出现超过该时长，并达到命中次数后才正式告警。建议 5。"
+              value={unauthorizedConfirm}
+              onChange={setUnauthorizedConfirm}
+              min={2}
+              max={30}
+            />
+            <RangeField
+              label="未知人员命中"
+              unit="次"
+              description="未知人员至少被连续/稳定检测到这些次数，才确认未授权。建议 4。"
+              value={unauthorizedMinHits}
+              onChange={setUnauthorizedMinHits}
+              min={2}
+              max={20}
             />
             <RangeField
               label="离岗判定"
@@ -108,6 +158,37 @@ export function SettingsPage() {
           </Panel>
         </div>
 
+        <div className="mt-4 rounded-2xl border border-white/6 bg-[#0d141c] px-4 py-4 text-sm text-slate-300">
+          <label className="flex items-center gap-3">
+            <input
+              type="checkbox"
+              checked={classScheduleEnabled}
+              onChange={(event) => setClassScheduleEnabled(event.target.checked)}
+            />
+            启用上课时间段：只在该时段内做专注度/离岗判断，未授权人员检测全天生效
+          </label>
+          <div className="mt-3 grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="mb-1 block text-xs text-slate-500">上课开始</span>
+              <input
+                type="time"
+                value={classStartTime}
+                onChange={(event) => setClassStartTime(event.target.value)}
+                className="field-input"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-xs text-slate-500">上课结束</span>
+              <input
+                type="time"
+                value={classEndTime}
+                onChange={(event) => setClassEndTime(event.target.value)}
+                className="field-input"
+              />
+            </label>
+          </div>
+        </div>
+
         <label className="mt-4 flex items-center gap-3 rounded-2xl border border-white/6 bg-[#0d141c] px-4 py-4 text-sm text-slate-300">
           <input type="checkbox" checked={popupEnabled} onChange={(event) => setPopupEnabled(event.target.checked)} />
           启用本地弹窗预警
@@ -124,6 +205,13 @@ export function SettingsPage() {
                 focus_threshold: focusThreshold,
                 leave_duration_seconds: leaveDuration,
                 absence_duration_seconds: absenceDuration,
+                focus_low_duration_seconds: focusLowDuration,
+                face_missing_grace_seconds: faceMissingGrace,
+                unauthorized_confirm_seconds: unauthorizedConfirm,
+                unauthorized_min_hits: unauthorizedMinHits,
+                class_schedule_enabled: classScheduleEnabled,
+                class_start_time: classStartTime,
+                class_end_time: classEndTime,
                 alert_popup_enabled: popupEnabled,
               })
             }
@@ -140,8 +228,12 @@ export function SettingsPage() {
           <SnapshotRow label="视频源类型" value="网络视频流" />
           <SnapshotRow label="视频流地址" value={settings?.camera_source ? (settings.camera_source.length > 24 ? settings.camera_source.slice(0, 24) + "..." : settings.camera_source) : "未配置"} />
           <SnapshotRow label="专注度阈值" value={`${settings?.focus_threshold ?? 60} 分`} />
+          <SnapshotRow label="低专注确认" value={`${settings?.focus_low_duration_seconds ?? 20} 秒`} />
+          <SnapshotRow label="面部不可见宽限" value={`${settings?.face_missing_grace_seconds ?? 20} 秒`} />
+          <SnapshotRow label="未授权确认" value={`${settings?.unauthorized_confirm_seconds ?? 5} 秒 / ${settings?.unauthorized_min_hits ?? 4} 次`} />
           <SnapshotRow label="离岗判定" value={`${settings?.leave_duration_seconds ?? 10} 秒`} />
           <SnapshotRow label="脱岗判定" value={`${settings?.absence_duration_seconds ?? 15} 秒`} />
+          <SnapshotRow label="上课时间段" value={settings?.class_schedule_enabled ? `${settings.class_start_time}–${settings.class_end_time}` : "未启用"} />
           <SnapshotRow label="弹窗预警" value={settings?.alert_popup_enabled ? "开启" : "关闭"} />
         </div>
       </aside>

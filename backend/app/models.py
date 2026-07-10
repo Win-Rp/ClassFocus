@@ -41,6 +41,22 @@ class SystemSetting(SQLModel, table=True):
     focus_threshold: float = 60
     leave_duration_seconds: int = 10
     absence_duration_seconds: int = 15
+    # How long an attention signal must persist before it becomes an alert.
+    # This is intentionally much longer than a blink, a quick glance, or picking
+    # something up from the desk.
+    focus_low_duration_seconds: int = 20
+    # Body is still visible but face is hidden/turned away. This is reported as
+    # "unobservable" first, then escalated only after the grace period.
+    face_missing_grace_seconds: int = 20
+    # Unknown people are tracked for several frames/seconds before they are
+    # considered truly unauthorized.
+    unauthorized_confirm_seconds: int = 5
+    unauthorized_min_hits: int = 4
+    # Optional class schedule. When enabled, focus/leave/absence rules run only
+    # inside this daily time window; unauthorized-person detection still runs.
+    class_schedule_enabled: bool = False
+    class_start_time: str = "08:00"
+    class_end_time: str = "18:00"
     alert_popup_enabled: bool = True
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -51,6 +67,13 @@ class SystemSettingUpdate(SQLModel):
     focus_threshold: Optional[float] = None
     leave_duration_seconds: Optional[int] = None
     absence_duration_seconds: Optional[int] = None
+    focus_low_duration_seconds: Optional[int] = None
+    face_missing_grace_seconds: Optional[int] = None
+    unauthorized_confirm_seconds: Optional[int] = None
+    unauthorized_min_hits: Optional[int] = None
+    class_schedule_enabled: Optional[bool] = None
+    class_start_time: Optional[str] = None
+    class_end_time: Optional[str] = None
     alert_popup_enabled: Optional[bool] = None
 
 

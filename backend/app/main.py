@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 import time
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, WebSocket
@@ -15,8 +16,8 @@ from sqlmodel import Session, select
 
 from .analysis_engine import AnalysisEngine, test_camera_connection
 from .database import AVATAR_DIR, STORAGE_DIR, get_session, get_settings, init_db
-from .models import AlertRecord, CameraTestRequest, Person, PersonUpdate, SystemSetting
-from .vision import capture_snapshot
+from .models import AlertRecord, CameraTestRequest, Person, PersonUpdate
+from .vision import capture_snapshot, runtime_acceleration_status
 
 
 analysis_engine = AnalysisEngine()
@@ -57,7 +58,11 @@ def person_to_dict(person: Person) -> dict:
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "analysisRunning": analysis_engine.is_running(),
+        "acceleration": runtime_acceleration_status(),
+    }
 
 
 @app.get("/api/dashboard/status")
@@ -172,6 +177,44 @@ def read_settings(session: Session = Depends(get_session)):
 
 @app.put("/api/settings")
 def update_settings(payload: dict, session: Session = Depends(get_session)):
+    numeric_ranges = {
+        "focus_threshold": (0, 100),
+        "leave_duration_seconds": (1, 3600),
+        "absence_duration_seconds": (1, 3600),
+        "focus_low_duration_seconds": (8, 300),
+        "face_missing_grace_seconds": (3, 120),
+        "unauthorized_confirm_seconds": (2, 120),
+        "unauthorized_min_hits": (2, 120),
+    }
+    integer_fields = {
+        "leave_duration_seconds",
+        "absence_duration_seconds",
+        "focus_low_duration_seconds",
+        "face_missing_grace_seconds",
+        "unauthorized_confirm_seconds",
+        "unauthorized_min_hits",
+    }
+    for key, (minimum, maximum) in numeric_ranges.items():
+        if key not in payload:
+            continue
+        value = payload[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise HTTPException(status_code=422, detail=f"{key} 必须是数字")
+        if key in integer_fields and not isinstance(value, int):
+            raise HTTPException(status_code=422, detail=f"{key} 必须是整数")
+        if value < minimum or value > maximum:
+            raise HTTPException(status_code=422, detail=f"{key} 必须在 {minimum} 到 {maximum} 之间")
+
+    for key in ("class_start_time", "class_end_time"):
+        if key in payload:
+            value = payload[key]
+            if not isinstance(value, str) or re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value) is None:
+                raise HTTPException(status_code=422, detail=f"{key} 必须使用 HH:MM 格式")
+
+    for key in ("class_schedule_enabled", "alert_popup_enabled"):
+        if key in payload and not isinstance(payload[key], bool):
+            raise HTTPException(status_code=422, detail=f"{key} 必须是布尔值")
+
     setting = get_settings(session)
     for key in (
         "camera_source",
@@ -179,6 +222,13 @@ def update_settings(payload: dict, session: Session = Depends(get_session)):
         "focus_threshold",
         "leave_duration_seconds",
         "absence_duration_seconds",
+        "focus_low_duration_seconds",
+        "face_missing_grace_seconds",
+        "unauthorized_confirm_seconds",
+        "unauthorized_min_hits",
+        "class_schedule_enabled",
+        "class_start_time",
+        "class_end_time",
         "alert_popup_enabled",
     ):
         if key in payload:
